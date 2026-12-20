@@ -48,15 +48,23 @@ Raw serialized `rab_bridge` structures are not a stable file format.
 ## Build and checks
 
 `recomp-audio::session` and `recomp_audio_session.h` separately provide native
-PCM delivery and output-session ownership. The packet profile retains a bounded
-single-producer/single-consumer queue, drop-new overflow, timestamp pruning that
-keeps the last block, and one device pull plus 20 ms of PCM for paced startup.
-It allocates its fixed store once and copies each accepted producer block once;
-consumption borrows that slot directly until release. Clear restores startup
-priming and resets recovery. The consumer calls `recomp_audio_packet_finish_pull`
-once after each completed device pull; only measured unit-rate shortages start
-reserve collection for following pulls. The shortage itself remains counted;
-unpaced or unobserved pulls do not initiate recovery.
+PCM delivery and output-session ownership. The bounded single-producer,
+single-consumer packet queue drops new packets on overflow. Unpaced playback
+submits source packets directly. Paced playback uses a consumer-owned clock
+bridge with a 32 ms target and up to 0.5% rate correction. The source rate
+stays unchanged at the sink interface. Device format conversion remains with
+the backend.
+
+Paced fill stages only the next filter window and keeps the reserve in the
+original slots. Backlog pruning counts queued source and device frames against
+a 64 ms ceiling and retains the last packet. A brief late packet can use up to
+40 ms of pitch-matched loop concealment. Once that runs out the bridge fades
+and leaves the missing tail observable at the sink. Only complete starvation,
+startup or an explicit clear starts priming. Clear resets the filter history.
+The consumer still calls `recomp_audio_packet_finish_pull` once per device pull.
+Sink observations use the actual output frame counts, and source packets that
+finish together share the same sink submission. No callback allocations or
+new producer-side locks are required.
 
 The output owner opens a paused stream, sets saved gain before resume, preserves
 the prior playback on failed replacement, serializes clear against callbacks,
