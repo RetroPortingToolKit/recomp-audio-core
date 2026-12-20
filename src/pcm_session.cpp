@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Matthew Stanley
 #include "recomp_audio_session.h"
+#define RECOMP_AUDIO_DRC_PRIVATE
+#define RECOMP_AUDIO_DRC_IMPL
+#include "recomp_audio_drc.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <new>
 
 namespace {
 constexpr size_t packets = RECOMP_AUDIO_PACKET_COUNT,
                  max_samples = RECOMP_AUDIO_PACKET_SAMPLES;
-constexpr uint64_t end_budget_ns = 64000000, prime_ms = 20;
+constexpr uint64_t queue_ms = 64, target_ms = 32;
+constexpr size_t render_frames = 2048;
 uint64_t host_clock() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count());
-}
-uint64_t saturated_add(uint64_t a, uint64_t b) {
-  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
 }
 bool byte_count_valid(int64_t bytes) {
   return bytes >= 0 && uint64_t(bytes) <= UINT32_MAX;
@@ -36,6 +36,13 @@ struct RecompAudioPacketSession {
   uint32_t rate = 0, channels = 0;
   bool paced = false, priming = false, recovering = false,
        reported_overflow = false;
+  // Only the consumer touches the filter, partial slot cursor and scratch.
+  // Both endpoints still exchange immutable packets through the same SPSC.
+  rab_bridge bridge{};
+  int16_t output[2 * render_frames]{};
+  size_t offset = 0;
+  bool exhausted = false;
+  ~RecompAudioPacketSession() { rab_free(&bridge); }
   uint64_t next_sequence = 0;
   RecompAudioPacketObserver observer{};
   uint64_t now() const {
@@ -45,23 +52,42 @@ struct RecompAudioPacketSession {
     if (observer.discarded)
       observer.discarded(observer.user, seq, reason, int(first));
   }
+  void reset() {
+    if (paced)
+      rab_reset(&bridge);
+    priming = paced;
+    recovering = exhausted = false;
+    queued_frames.store(0, std::memory_order_relaxed);
+  }
   void advance() {
+    offset = 0;
     ++consumer_read;
     read.store(consumer_read, std::memory_order_release);
   }
-  void prune(size_t published, uint64_t now_ns, uint32_t device_frames) {
+  size_t buffered(size_t published) const {
+    size_t samples = 0;
+    for (size_t i = 0; i < published - consumer_read; ++i)
+      samples += slots[(consumer_read + i) % packets].samples;
+    return (samples - offset) / channels;
+  }
+  // Account for PCM actually waiting to play. A delayed callback does not
+  // turn a short queue into a backlog. Keep the newest packet in all cases.
+  size_t prune(size_t published, uint32_t device_frames) {
     if (!paced)
-      return;
-    while (published - consumer_read > 1) {
+      return 0;
+    auto pending = buffered(published);
+    const uint64_t retained =
+        uint64_t(device_frames) +
+        uint64_t(std::max(0.0, double(bridge.in_count) - bridge.out_pos));
+    while (published - consumer_read > 1 &&
+           (retained + pending) * 1000 > uint64_t(rate) * queue_ms) {
       const auto &p = slots[consumer_read % packets];
-      const uint64_t frames = uint64_t(device_frames) + p.samples / channels;
-      const uint64_t age = now_ns > p.produced_ns ? now_ns - p.produced_ns : 0;
-      if (saturated_add(age, frames * 1000000000ull / rate) <= end_budget_ns)
-        break;
+      pending -= (p.samples - offset) / channels;
       const auto seq = p.sequence;
       advance();
       discard(seq, RECOMP_AUDIO_PACED_BACKLOG);
     }
+    return pending;
   }
 };
 extern "C" RecompAudioPacketSession *
@@ -80,6 +106,20 @@ recomp_audio_packet_create(uint32_t rate, uint32_t channels, int paced,
   q->channels = channels;
   q->paced = paced != 0;
   q->priming = q->paced;
+  if (q->paced) {
+    rab_config cfg;
+    rab_config_defaults(&cfg);
+    // SDL still owns final device-format conversion. Correct only the drift
+    // between the producer clock and SDL's demand in source frames.
+    cfg.source_rate = cfg.host_rate = rate;
+    cfg.channels = int(channels);
+    cfg.target_ms = double(target_ms);
+    cfg.max_correction = 0.005;
+    cfg.delivery_profile = 2; // bounded loop, then fade on sustained stalls
+    cfg.stretch_limit_ms = 40.0;
+    if (rab_init(&q->bridge, &cfg))
+      return nullptr;
+  }
   if (observer)
     q->observer = *observer;
   for (size_t i = 0; i < packets; ++i)
@@ -128,40 +168,136 @@ extern "C" int recomp_audio_packet_peek(RecompAudioPacketSession *q,
       q->consumer_read == q->write.load(std::memory_order_acquire))
     return 0;
   *out = q->slots[q->consumer_read % packets];
+  out->pcm += q->offset;
+  out->samples -= q->offset;
   return 1;
 }
 extern "C" void recomp_audio_packet_advance(RecompAudioPacketSession *q) {
   if (q && q->consumer_read != q->write.load(std::memory_order_acquire))
     q->advance();
 }
-extern "C" void recomp_audio_packet_prune(RecompAudioPacketSession *q,
-                                          uint64_t now, uint32_t queued) {
+extern "C" void recomp_audio_packet_prune(RecompAudioPacketSession *q, uint64_t,
+                                          uint32_t queued) {
   if (q)
-    q->prune(q->write.load(std::memory_order_acquire), now, queued);
+    q->prune(q->write.load(std::memory_order_acquire), queued);
 }
 extern "C" int recomp_audio_packet_ready(RecompAudioPacketSession *q,
-                                         size_t requested, uint64_t now) {
+                                         size_t requested, uint64_t) {
   if (!q)
     return 0;
+  if (q->exhausted) {
+    q->reset();
+    q->recovering = true;
+  }
   if (!q->priming)
     return 1;
   if (!requested)
     return 0;
-  const uint64_t reserve =
-      (uint64_t(q->rate) * prime_ms + 999) / 1000 * q->channels;
-  const uint64_t target = reserve + std::min<uint64_t>(requested, reserve);
   const size_t published = q->write.load(std::memory_order_acquire);
   const bool full = published - q->consumer_read == packets;
-  q->prune(published, now, 0);
-  uint64_t available = 0;
-  for (size_t i = 0; i < published - q->consumer_read; ++i) {
-    available += q->slots[(q->consumer_read + i) % packets].samples;
-    if (available >= target)
-      break;
-  }
-  q->priming = available < target && !full;
+  const size_t available = q->prune(published, 0);
+  q->priming =
+      uint64_t(available) * 1000 < uint64_t(q->rate) * target_ms && !full;
   return !q->priming;
 }
+
+namespace {
+uint32_t queued(const RecompAudioStreamInfo &info, uint32_t channels) {
+  return byte_count_valid(info.queued_bytes)
+             ? uint32_t(info.queued_bytes) / (2 * channels)
+             : 0;
+}
+RecompAudioSubmission put(RecompAudioPacketSession *q,
+                          const RecompAudioSink *sink, void *stream,
+                          const RecompAudioStreamInfo &before,
+                          const int16_t *pcm, size_t samples,
+                          uint64_t dequeued) {
+  RecompAudioSubmission s{};
+  s.dequeued_ns = dequeued;
+  s.put_started_ns = q->now();
+  s.succeeded = samples ? sink->put(sink->user, stream, pcm, samples) : 0;
+  s.put_completed_ns = q->now();
+  const auto after =
+      sink->info(sink->user, stream,
+                 RECOMP_AUDIO_QUERY_QUEUED | RECOMP_AUDIO_QUERY_AVAILABLE);
+  if (byte_count_valid(before.queued_bytes)) {
+    s.valid |= 1;
+    s.queued_before_frames = queued(before, q->channels);
+  }
+  if (byte_count_valid(after.queued_bytes)) {
+    s.valid |= 2;
+    s.queued_after_frames = queued(after, q->channels);
+  }
+  if (byte_count_valid(before.available_bytes)) {
+    s.valid |= 4;
+    s.available_before_bytes = uint32_t(before.available_bytes);
+  }
+  if (byte_count_valid(after.available_bytes)) {
+    s.valid |= 8;
+    s.available_after_bytes = uint32_t(after.available_bytes);
+  }
+  q->queued_frames.store(s.queued_after_frames, std::memory_order_relaxed);
+  return s;
+}
+
+void fill_paced(RecompAudioPacketSession *q, const RecompAudioSink *sink,
+                void *stream, size_t requested) {
+  auto &b = q->bridge;
+  const auto channels = q->channels;
+  size_t frames = requested / channels;
+  // Oversized requests must fit the scratch buffer and the filter history.
+  const auto limit =
+      std::min(render_frames, size_t(std::max(1u, q->rate / 40)));
+  while (frames) {
+    const auto before =
+        sink->info(sink->user, stream,
+                   RECOMP_AUDIO_QUERY_QUEUED | RECOMP_AUDIO_QUERY_AVAILABLE);
+    const size_t published = q->write.load(std::memory_order_acquire);
+    const auto device = queued(before, channels);
+    const size_t pending = q->prune(published, device);
+    const int chunk = int(std::min(frames, limit));
+    // Keep the reserve in the packet queue. Stage only the input needed for
+    // this pull, including FIR lookahead. No second producer or device clock.
+    b.primed = 1; // packet_ready already admitted this epoch
+    const double waiting_ms = (double(pending) + device) * 1000.0 / q->rate;
+    rab__update_controller(&b, rab_fill_ms(&b) + waiting_ms);
+    // One guard frame covers accumulated rounding in the filter's repeated
+    // fractional steps when the final position lies on a frame boundary.
+    const uint64_t target =
+        uint64_t(b.out_pos + (chunk - 1) * b.cur_step) + b.half + 2;
+    const uint64_t dequeued = q->now();
+    uint64_t consumed[packets];
+    size_t count = 0;
+    while (q->consumer_read != published && b.in_count < target) {
+      const auto &p = q->slots[q->consumer_read % packets];
+      const auto take = std::min<uint64_t>((p.samples - q->offset) / channels,
+                                           target - b.in_count);
+      rab_push(&b, p.pcm + q->offset, int(take));
+      q->offset += size_t(take) * channels;
+      if (q->offset == p.samples) {
+        consumed[count++] = p.sequence;
+        q->advance();
+      }
+    }
+    const int n = rab__render(&b, q->output, chunk, 1);
+    const auto submission =
+        put(q, sink, stream, before, q->output, size_t(n) * channels, dequeued);
+    if (q->observer.submitted)
+      for (size_t i = 0; i < count; ++i)
+        q->observer.submitted(q->observer.user, consumed[i], &submission);
+    if (n < chunk) {
+      // Concealment and the fade have run out. Leave the missing tail
+      // observable at the sink. Prime again on the *next* pull only.
+      q->exhausted = true;
+      return;
+    }
+    if (!submission.succeeded)
+      return;
+    frames -= size_t(n);
+  }
+}
+} // namespace
+
 extern "C" void recomp_audio_packet_fill(RecompAudioPacketSession *q,
                                          const RecompAudioSink *sink,
                                          void *stream, size_t requested,
@@ -169,57 +305,22 @@ extern "C" void recomp_audio_packet_fill(RecompAudioPacketSession *q,
   if (!q || !sink || !sink->info || !sink->put)
     return;
   if (recomp_audio_packet_ready(q, requested, started)) {
-    while (requested) {
-      const size_t published = q->write.load(std::memory_order_acquire);
-      if (q->consumer_read == published)
-        break;
-      const auto before =
-          sink->info(sink->user, stream, RECOMP_AUDIO_QUERY_QUEUED);
-      q->prune(published, started,
-               !byte_count_valid(before.queued_bytes)
-                   ? 0
-                   : uint32_t(before.queued_bytes) / (2 * q->channels));
-      const auto &p = q->slots[q->consumer_read % packets];
-      RecompAudioSubmission s{};
-      s.dequeued_ns = q->now();
-      const auto available =
-          sink->info(sink->user, stream, RECOMP_AUDIO_QUERY_AVAILABLE);
-      s.put_started_ns = q->now();
-      s.succeeded = sink->put(sink->user, stream, p.pcm, p.samples);
-      s.put_completed_ns = q->now();
-      const auto after =
-          sink->info(sink->user, stream,
-                     RECOMP_AUDIO_QUERY_QUEUED | RECOMP_AUDIO_QUERY_AVAILABLE);
-      if (byte_count_valid(before.queued_bytes)) {
-        s.valid |= 1;
-        s.queued_before_frames =
-            uint32_t(before.queued_bytes) / (2 * q->channels);
+    if (q->paced) {
+      fill_paced(q, sink, stream, requested);
+    } else {
+      while (requested &&
+             q->consumer_read != q->write.load(std::memory_order_acquire)) {
+        const auto before = sink->info(sink->user, stream,
+                                       RECOMP_AUDIO_QUERY_QUEUED |
+                                           RECOMP_AUDIO_QUERY_AVAILABLE);
+        const auto &p = q->slots[q->consumer_read % packets];
+        const auto s = put(q, sink, stream, before, p.pcm, p.samples, q->now());
+        if (q->observer.submitted)
+          q->observer.submitted(q->observer.user, p.sequence, &s);
+        requested = requested > p.samples ? requested - p.samples : 0;
+        q->advance();
       }
-      if (byte_count_valid(after.queued_bytes)) {
-        s.valid |= 2;
-        s.queued_after_frames =
-            uint32_t(after.queued_bytes) / (2 * q->channels);
-      }
-      if (byte_count_valid(available.available_bytes)) {
-        s.valid |= 4;
-        s.available_before_bytes = uint32_t(available.available_bytes);
-      }
-      if (byte_count_valid(after.available_bytes)) {
-        s.valid |= 8;
-        s.available_after_bytes = uint32_t(after.available_bytes);
-      }
-      if (q->observer.submitted)
-        q->observer.submitted(q->observer.user, p.sequence, &s);
-      requested = requested > p.samples ? requested - p.samples : 0;
-      q->advance();
     }
-    const auto final =
-        sink->info(sink->user, stream, RECOMP_AUDIO_QUERY_QUEUED);
-    q->queued_frames.store(!byte_count_valid(final.queued_bytes)
-                               ? 0
-                               : uint32_t(final.queued_bytes) /
-                                     (2 * q->channels),
-                           std::memory_order_relaxed);
   }
   const auto end = q->now();
   q->submit_ns.fetch_add(end > started ? end - started : 0,
@@ -234,9 +335,7 @@ extern "C" void recomp_audio_packet_discard(RecompAudioPacketSession *q,
     q->discard(p.sequence, reason);
     q->advance();
   }
-  q->priming = q->paced;
-  q->recovering = false;
-  q->queued_frames.store(0, std::memory_order_relaxed);
+  q->reset();
 }
 extern "C" void
 recomp_audio_packet_discard_notify(RecompAudioPacketSession *q, void *user,
@@ -249,9 +348,7 @@ recomp_audio_packet_discard_notify(RecompAudioPacketSession *q, void *user,
       notify(user, p.sequence);
     q->advance();
   }
-  q->priming = q->paced;
-  q->recovering = false;
-  q->queued_frames.store(0, std::memory_order_relaxed);
+  q->reset();
 }
 extern "C" uint32_t
 recomp_audio_packet_queued_frames(const RecompAudioPacketSession *q) {
@@ -278,8 +375,7 @@ extern "C" int recomp_audio_packet_finish_pull(RecompAudioPacketSession *q,
   if (q->priming)
     return 1 | (recovering ? 2 : 0);
   const bool shortage = observed && requested_frames > available_frames;
-  q->priming = shortage;
-  q->recovering = shortage;
+  q->recovering = false;
   // The pull which exposed a shortage remains non-priming in observations.
   // The release of a recovered reserve belongs to the recovery it completes.
   return (recovering && !shortage ? 1 : 0) | (recovering ? 2 : 0);
@@ -372,9 +468,8 @@ struct RecompAudioOutputSession {
 };
 extern "C" RecompAudioOutputSession *
 recomp_audio_output_create(const RecompAudioBackend *b) {
-  if (!b || !b->open || !b->resume ||
-      !b->set_gain || !b->gain || !b->lock || !b->unlock || !b->clear ||
-      !b->detach || !b->destroy)
+  if (!b || !b->open || !b->resume || !b->set_gain || !b->gain || !b->lock ||
+      !b->unlock || !b->clear || !b->detach || !b->destroy)
     return nullptr;
   auto *out = new (std::nothrow) RecompAudioOutputSession;
   if (out)
@@ -394,8 +489,7 @@ extern "C" int recomp_audio_output_open(RecompAudioOutputSession *out,
     return 0;
   }
   p->source = source;
-  if (!out || !rate || rate > INT32_MAX || !channels ||
-      channels > 2)
+  if (!out || !rate || rate > INT32_MAX || !channels || channels > 2)
     return 0;
   p->backend = out->backend;
   auto &b = p->backend;

@@ -107,7 +107,11 @@ static void pacing() {
   std::vector<int16_t> old(2048, 11), fresh(2048, 29);
   recomp_audio_packet_submit(q, old.data(), old.size(), 1, 0);
   recomp_audio_packet_submit(q, fresh.data(), fresh.size(), 2, 19000000);
-  recomp_audio_packet_prune(q, 20000000, 1440);
+  // The two blocks fit even after a long scheduling gap. Only the extra
+  // 30 ms at the device pushes the total over the buffered-time ceiling.
+  recomp_audio_packet_prune(q, 200000000, 0);
+  assert(recomp_audio_packet_read_position(q) == 0);
+  recomp_audio_packet_prune(q, 201000000, 1440);
   assert(recomp_audio_packet_read_position(q) == 1);
   recomp_audio_packet_prune(q, 240000000, 0);
   RecompAudioPacket last{};
@@ -123,12 +127,18 @@ static void pacing() {
   Sink sink;
   auto output = sink.api();
   recomp_audio_packet_fill(q, &output, nullptr, 4096, 300000000);
-  assert(o.discarded == std::vector<uint64_t>({1, 2}) &&
-         o.submitted == std::vector<uint64_t>({3, 4}));
-  assert(sink.pcm.size() == 4096 && sink.pcm.front() == 3 &&
-         sink.pcm[2048] == 4);
+  // Three 1024-frame packets fit exactly. The fourth packet partially
+  // supplies filter lookahead for the first two consumed packets.
+  assert(o.discarded == std::vector<uint64_t>({1}) &&
+         o.submitted == std::vector<uint64_t>({2, 3}));
+  assert(sink.pcm.size() == 4096 && sink.pcm[1024] == 2 &&
+         sink.pcm[3072] == 3);
   assert(recomp_audio_packet_queued_frames(q) == 2048 &&
-         recomp_audio_packet_read_position(q) == 4);
+         recomp_audio_packet_read_position(q) == 3);
+  assert(recomp_audio_packet_peek(q, &last) && last.sequence == 4 &&
+         last.samples && last.samples < 2048);
+  assert(!recomp_audio_packet_finish_pull(q, 1024, 1018, 1));
+  assert(!recomp_audio_packet_priming(q));
   // Queue delivery asks only for the observations it consumes, with no format
   // query.
   assert(

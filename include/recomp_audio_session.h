@@ -81,17 +81,23 @@ void recomp_audio_packet_destroy(RecompAudioPacketSession *);
  */
 int recomp_audio_packet_submit(RecompAudioPacketSession *, const int16_t *,
                                size_t, uint64_t field, uint64_t produced_ns);
-/* The returned PCM is immutable and borrowed until consumer advance/discard
+/* Paced playback may consume part of a packet. Peek returns the unconsumed
+ * suffix. PCM is immutable and borrowed until consumer advance/discard
  * (including fill), or destroy. The producer cannot reclaim this published slot
  * until consumer advance releases it; reads of other slots do not invalidate
  * it.
  */
 int recomp_audio_packet_peek(RecompAudioPacketSession *, RecompAudioPacket *);
 void recomp_audio_packet_advance(RecompAudioPacketSession *);
+/* Pruning uses buffered duration including device_frames. The timestamp is
+ * retained for compatibility. The newest packet is never removed. */
 void recomp_audio_packet_prune(RecompAudioPacketSession *, uint64_t now_ns,
                                uint32_t device_frames);
 int recomp_audio_packet_ready(RecompAudioPacketSession *,
                               size_t requested_samples, uint64_t now_ns);
+/* Paced pulls use a consumer-owned clock bridge. A packet's submitted event
+ * reports the sink operation accepting its final input, including filter
+ * lookahead. Several packets may contribute to a single sink operation. */
 void recomp_audio_packet_fill(RecompAudioPacketSession *,
                               const RecompAudioSink *, void *stream,
                               size_t requested_samples,
@@ -107,8 +113,9 @@ uint64_t recomp_audio_packet_take_submit_ns(RecompAudioPacketSession *);
 size_t recomp_audio_packet_read_position(const RecompAudioPacketSession *);
 int recomp_audio_packet_priming(const RecompAudioPacketSession *);
 /* Consumer-only, once after each device pull. observed means both frame counts
- * describe a measured unit-rate pull. A paced shortage re-primes subsequent
- * pulls; unpaced and unobserved pulls never initiate recovery. Return bits:
+ * describe a measured unit-rate pull. A short observation by itself does
+ * not restart playback. Paced fill re-primes only after running out of both
+ * live input and bounded concealment. Return bits:
  * 1 = intentional priming/recovery release, 2 = part of an active recovery. */
 int recomp_audio_packet_finish_pull(RecompAudioPacketSession *,
                                     uint32_t requested_frames,

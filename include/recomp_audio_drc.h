@@ -29,7 +29,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(RECOMP_AUDIO_DRC_PRIVATE)
 extern "C" {
 #endif
 
@@ -106,39 +106,47 @@ typedef struct rab_bridge {
     rab_stats stats;
 } rab_bridge;
 
+/* Standalone consumers can embed a private implementation alongside the
+ * public resampler library without exporting duplicate rab_* symbols. */
+#ifdef RECOMP_AUDIO_DRC_PRIVATE
+#define RAB_API static inline
+#else
+#define RAB_API
+#endif
+
 /* Fill a config with the locked-in ecosystem defaults. You must still set
  * channels, source_rate and host_rate afterwards. */
-void rab_config_defaults(rab_config *c);
+RAB_API void rab_config_defaults(rab_config *c);
 
 /* Allocate internal buffers and build the polyphase filter bank. Returns 0 on
  * success, non-zero on allocation/parameter failure. */
-int  rab_init(rab_bridge *b, const rab_config *cfg);
+RAB_API int  rab_init(rab_bridge *b, const rab_config *cfg);
 /* Discard queued/history audio and return the initialized bridge to its
  * pre-roll state without reallocating its ring or filter bank. The caller must
  * synchronize producer/consumer access while resetting. */
-void rab_reset(rab_bridge *b);
-void rab_free(rab_bridge *b);
+RAB_API void rab_reset(rab_bridge *b);
+RAB_API void rab_free(rab_bridge *b);
 
 /* Producer: append `frames` interleaved int16 source samples. Thread: emu side. */
-void rab_push(rab_bridge *b, const int16_t *interleaved, int frames);
+RAB_API void rab_push(rab_bridge *b, const int16_t *interleaved, int frames);
 
 /* Publish an immutable, normalized F32 block prepared by the producer outside
  * callback exclusion. Same synchronization as rab_push. Returns 1 on success;
  * returns 0 WITHOUT changing the bridge when the original per-frame overflow
  * handling is needed. In that case the caller must use rab_push on its S16
  * input. Does not retain the prepared pointer. */
-int rab_try_push_prepared(rab_bridge *b, const float *interleaved, int frames);
+RAB_API int rab_try_push_prepared(rab_bridge *b, const float *interleaved, int frames);
 
 /* Consumer: render exactly `frames` interleaved int16 host samples (never
  * blocks; emits faded silence on underrun / before prime). Thread: callback. */
-void rab_pull(rab_bridge *b, int16_t *out, int frames);
+RAB_API void rab_pull(rab_bridge *b, int16_t *out, int frames);
 
 /* Current ring fill expressed in milliseconds of source audio. */
-double rab_fill_ms(const rab_bridge *b);
+RAB_API double rab_fill_ms(const rab_bridge *b);
 
-void rab_get_stats(const rab_bridge *b, rab_stats *out);
+RAB_API void rab_get_stats(const rab_bridge *b, rab_stats *out);
 
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(RECOMP_AUDIO_DRC_PRIVATE)
 }
 #endif
 
@@ -165,7 +173,7 @@ static double rab__blackman(double tn) { /* tn in [-1,1] */
     return 0.42 - 0.5 * cos(a) + 0.08 * cos(2.0 * a);
 }
 
-void rab_config_defaults(rab_config *c) {
+RAB_API void rab_config_defaults(rab_config *c) {
     c->delivery_profile = 0;
     c->stretch_limit_ms = 80.0;
     c->channels       = 2;
@@ -189,7 +197,7 @@ void rab_config_defaults(rab_config *c) {
     c->stretch_xfade_ms = 4.0;
 }
 
-int rab_init(rab_bridge *b, const rab_config *cfg) {
+RAB_API int rab_init(rab_bridge *b, const rab_config *cfg) {
     if (!b || !cfg) return 1;
     if (cfg->delivery_profile != 0 && cfg->delivery_profile != 1 && cfg->delivery_profile != 2) return 8;
     if (!isfinite(cfg->source_rate) || !isfinite(cfg->host_rate) ||
@@ -266,7 +274,7 @@ int rab_init(rab_bridge *b, const rab_config *cfg) {
     return 0;
 }
 
-void rab_reset(rab_bridge *b) {
+RAB_API void rab_reset(rab_bridge *b) {
     if (!b) return;
     if (b->ring)
         memset(b->ring, 0, (size_t)b->cap * (size_t)b->cfg.channels * sizeof(float));
@@ -289,19 +297,19 @@ void rab_reset(rab_bridge *b) {
     memset(&b->stats, 0, sizeof(b->stats));
 }
 
-void rab_free(rab_bridge *b) {
+RAB_API void rab_free(rab_bridge *b) {
     if (!b) return;
     free(b->coeffs); b->coeffs = NULL;
     free(b->ring);   b->ring   = NULL;
 }
 
-double rab_fill_ms(const rab_bridge *b) {
+RAB_API double rab_fill_ms(const rab_bridge *b) {
     double fill = (double)b->in_count - b->out_pos;
     if (fill < 0.0) fill = 0.0;
     return fill * 1000.0 / b->cfg.source_rate;
 }
 
-void rab_push(rab_bridge *b, const int16_t *in, int frames) {
+RAB_API void rab_push(rab_bridge *b, const int16_t *in, int frames) {
     int ch = b->cfg.channels;
     for (int f = 0; f < frames; ++f) {
         double fill = (double)b->in_count - b->out_pos;
@@ -321,7 +329,7 @@ void rab_push(rab_bridge *b, const int16_t *in, int frames) {
     b->stats.pushed_frames += (uint64_t)frames;
 }
 
-int rab_try_push_prepared(rab_bridge *b, const float *in, int frames) {
+RAB_API int rab_try_push_prepared(rab_bridge *b, const float *in, int frames) {
     /* Below 2^53, every source count in this block has an exact double
      * representation. The last frame has the greatest pre-push fill. Proving
      * it below the overflow boundary therefore proves every original scalar
@@ -347,9 +355,8 @@ int rab_try_push_prepared(rab_bridge *b, const float *in, int frames) {
     return 1;
 }
 
-static void rab__update_controller(rab_bridge *b) {
+static void rab__update_controller(rab_bridge *b, double fill_ms) {
     rab_config *c = &b->cfg;
-    double fill_ms = rab_fill_ms(b);
     b->stats.last_fill_ms = fill_ms;
 
     if (!b->primed && fill_ms >= b->prime_ms) b->primed = 1;
@@ -514,9 +521,12 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
     return (double)bestL;
 }
 
-void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+/* The packet session keeps its reserve in the SPSC slots. It updates the
+ * controller with that fill before staging just the next filter window.
+ * A pull sink can leave an exhausted tail short after the fade. Direct block
+ * consumers retain the exact-size contract, including silence padding. */
+static int rab__render(rab_bridge *b, int16_t *out, int frames, int stop_on_empty) {
     int ch = b->cfg.channels;
-    rab__update_controller(b);
 
     double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
     double step  = b->cur_step;
@@ -613,6 +623,10 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
             b->gain -= gstep; if (b->gain < target_gain) b->gain = target_gain;
         }
 
+        if (stop_on_empty && !delivering && b->gain == 0.0) {
+            b->stats.pulled_frames += (uint64_t)f;
+            return f;
+        }
         for (int c = 0; c < ch; ++c) {
             double v = (double)s[c] * b->gain * 32768.0;
             if (v >  32767.0) v =  32767.0;
@@ -621,9 +635,16 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
         }
     }
     b->stats.pulled_frames += (uint64_t)frames;
+    return frames;
 }
 
-void rab_get_stats(const rab_bridge *b, rab_stats *out) { *out = b->stats; }
+RAB_API void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+    rab__update_controller(b, rab_fill_ms(b));
+    rab__render(b, out, frames, 0);
+}
+
+RAB_API void rab_get_stats(const rab_bridge *b, rab_stats *out) { *out = b->stats; }
 
 #endif /* RECOMP_AUDIO_DRC_IMPL */
+#undef RAB_API
 #endif /* RECOMP_AUDIO_DRC_H */
