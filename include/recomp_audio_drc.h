@@ -521,11 +521,19 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
     return (double)bestL;
 }
 
+/* Packet pulls can switch back to live PCM anywhere in the concealment
+ * loop. Pitch matching the loop endpoints does not align that splice.
+ * Keep a short join across pulls, independent of the starvation fade. */
+typedef struct {
+    float from[2];
+    double remaining;
+} rab__packet_join;
+
 /* The packet session keeps its reserve in the SPSC slots. It updates the
  * controller with that fill before staging just the next filter window.
  * A pull sink can leave an exhausted tail short after the fade. Direct block
  * consumers retain the exact-size contract, including silence padding. */
-static int rab__render(rab_bridge *b, int16_t *out, int frames, int stop_on_empty) {
+static int rab__render(rab_bridge *b, int16_t *out, int frames, rab__packet_join *join) {
     int ch = b->cfg.channels;
 
     double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
@@ -548,6 +556,7 @@ static int rab__render(rab_bridge *b, int16_t *out, int frames, int stop_on_empt
 
         float s[2] = {0.0f, 0.0f};
         int   delivering = 0;
+        int   was_concealing = b->concealing;
 
         if (have) {
             /* live forward play; caught up to real audio, so leave conceal mode */
@@ -610,6 +619,22 @@ static int rab__render(rab_bridge *b, int16_t *out, int frames, int stop_on_empt
                 b->stats.underrun_events++;
         }
 
+        if (join && delivering) {
+            if (was_concealing != b->concealing) {
+                join->from[0] = b->last_out[0];
+                join->from[1] = b->last_out[1];
+                join->remaining = 1.0;
+            }
+            if (join->remaining > 0.0) {
+                /* Blend from the previous output over 1.5 ms. The live
+                 * cursor still advances once for every real sample. */
+                double t = join->remaining;
+                double w = t * t * (3.0 - 2.0 * t);
+                for (int c = 0; c < ch; ++c)
+                    s[c] = (float)(w * join->from[c] + (1.0 - w) * s[c]);
+                join->remaining -= 2.0 * gstep;
+            }
+        }
         if (delivering) {
             b->last_out[0] = s[0];
             if (ch == 2) b->last_out[1] = s[1];
@@ -623,7 +648,7 @@ static int rab__render(rab_bridge *b, int16_t *out, int frames, int stop_on_empt
             b->gain -= gstep; if (b->gain < target_gain) b->gain = target_gain;
         }
 
-        if (stop_on_empty && !delivering && b->gain == 0.0) {
+        if (join && !delivering && b->gain == 0.0) {
             b->stats.pulled_frames += (uint64_t)f;
             return f;
         }
