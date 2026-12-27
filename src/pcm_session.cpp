@@ -39,6 +39,7 @@ struct RecompAudioPacketSession {
   // Only the consumer touches the filter, partial slot cursor and scratch.
   // Both endpoints still exchange immutable packets through the same SPSC.
   rab_bridge bridge{};
+  rab__packet_join join{};
   int16_t output[2 * render_frames]{};
   size_t offset = 0;
   bool exhausted = false;
@@ -53,6 +54,7 @@ struct RecompAudioPacketSession {
       observer.discarded(observer.user, seq, reason, int(first));
   }
   void reset() {
+    join = {};
     if (paced)
       rab_reset(&bridge);
     priming = paced;
@@ -279,7 +281,7 @@ void fill_paced(RecompAudioPacketSession *q, const RecompAudioSink *sink,
         q->advance();
       }
     }
-    const int n = rab__render(&b, q->output, chunk, 1);
+    const int n = rab__render(&b, q->output, chunk, &q->join);
     const auto submission =
         put(q, sink, stream, before, q->output, size_t(n) * channels, dequeued);
     if (q->observer.submitted)

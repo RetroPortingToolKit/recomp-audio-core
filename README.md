@@ -58,7 +58,9 @@ the backend.
 Paced fill stages only the next filter window and keeps the reserve in the
 original slots. Backlog pruning counts queued source and device frames against
 a 64 ms ceiling and retains the last packet. A brief late packet can use up to
-40 ms of pitch-matched loop concealment. Once that runs out the bridge fades
+40 ms of pitch-matched loop concealment. A 1.5 ms blend at entry and return
+keeps an interrupted loop from clicking when fresh audio arrives mid-cycle.
+Once concealment runs out the bridge fades
 and leaves the missing tail observable at the sink. Only complete starvation,
 startup or an explicit clear starts priming. Clear resets the filter history.
 The consumer still calls `recomp_audio_packet_finish_pull` once per device pull.
